@@ -11,8 +11,12 @@
   "license": "ISC",
   "description": "",
   "dependencies": {
+    "browsers": "^1.0.2",
+    "chrome": "^0.1.0",
     "cors": "^2.8.6",
     "express": "^5.3.0",
+    "install": "^0.13.0",
+    "npx": "^10.2.2",
     "puppeteer": "^25.18.1"
   },
   "devDependencies": {

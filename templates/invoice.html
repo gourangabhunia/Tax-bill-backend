@@ -21,7 +21,7 @@ body {
   background: white;
   color: #000;
   font-family: Arial, Helvetica, sans-serif;
-  font-size: 9px;
+  font-size: 10.5px;
 }
 
 .invoice-page {
@@ -40,7 +40,7 @@ body {
 
 .invoice-heading {
   text-align: center;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: bold;
   margin-bottom: 3px;
 }
@@ -49,7 +49,7 @@ body {
   position: absolute;
   right: 0.38in;
   top: 0.36in;
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: bold;
   font-style: italic;
 }
@@ -92,7 +92,7 @@ body {
 }
 
 .company-name {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: bold;
   margin-bottom: 4px;
 }
@@ -102,7 +102,7 @@ body {
 .bank p {
   margin: 3px 0;
   line-height: 1.3;
-  font-size: 9px;
+  font-size: 10.5px;
 }
 
 .invoice-info {
@@ -123,12 +123,12 @@ body {
 
 .info small {
   display: block;
-  font-size: 8px;
+  font-size: 9.5px;
   margin-bottom: 3px;
 }
 
 .info strong {
-  font-size: 9px;
+  font-size: 10.5px;
 }
 
 .parties {
@@ -150,7 +150,7 @@ body {
 
 .party-title {
   font-weight: bold;
-  font-size: 9px;
+  font-size: 10px;
   margin-bottom: 5px;
 }
 
@@ -173,13 +173,13 @@ body {
 }
 
 .goods th {
-  font-size: 8.5px;
+  font-size: 10px;
   text-align: center;
   border-bottom: 1px solid #000;
 }
 
 .goods td {
-  font-size: 8.5px;
+  font-size: 10px;
   line-height: 1.3;
 }
 
@@ -206,7 +206,7 @@ body {
   border-top: 0;
   padding: 6px;
   min-height: 65px;
-  font-size: 9px;
+  font-size: 10px;
 }
 
 .summary p {
@@ -233,8 +233,9 @@ body {
 .tax td {
   padding: 2px 3px;
   border-right: 1px solid #999;
-  font-size: 8px;
-  line-height: 1.15;
+  font-size: 11px;
+  line-height: 1.25;
+  padding: 3px 4px;
   vertical-align: middle;
 }
 
@@ -276,7 +277,7 @@ body {
   border-top: 0;
   min-height: 38px;
   padding: 7px;
-  font-size: 9px;
+  font-size: 10px;
 }
 
 .bottom {
@@ -290,7 +291,7 @@ body {
 .declaration,
 .bank {
   padding: 7px;
-  font-size: 9px;
+  font-size: 10px;
 }
 
 .declaration {
@@ -330,7 +331,7 @@ body {
 .footer {
   text-align: center;
   margin-top: 5px;
-  font-size: 8px;
+  font-size: 9.5px;
 }
 
 .supplier-logo {
@@ -433,7 +434,7 @@ body {
 .signature-box .customer-sign {
   text-align: left;
   vertical-align: top;
-  font-size: 9px;
+  font-size: 10px;
 }
 
 .signature-box .company-sign {
@@ -456,14 +457,14 @@ body {
 
 .signature-box .signatory-row span {
   display: block;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   margin-bottom: 5px;
 }
 
 .signature-box .signatory-row strong {
   display: block;
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 700;
 }
 
@@ -482,6 +483,20 @@ body {
     box-shadow: 0 2px 12px #999;
   }
 }
+
+/* Slightly larger print typography */
+.supplier p, .party p, .bank p { font-size: 10.5px; }
+.info small { font-size: 9.5px; }
+.party-title { font-size: 10px; }
+.goods th, .goods td { font-size: 10px; }
+.summary { font-size: 10px; }
+.tax th, .tax td { font-size: 11px; }
+.tax-words { font-size: 10px; }
+.declaration, .bank { font-size: 10px; }
+.signature-box .customer-sign { font-size: 10px; }
+.signature-box .signatory-row strong { font-size: 10px; }
+.footer { font-size: 9.5px; }
+
 </style>
 </head>
 
@@ -768,9 +783,8 @@ function taxSummary(rows, sameState) {
           <td>${money(item.gst / 2)}%</td>
           <td>${money(half)}</td>
         ` : `
-          <td colspan="4">
-            IGST ${money(item.gst)}% — ${money(item.tax)}
-          </td>
+          <td>${money(item.gst)}%</td>
+          <td>${money(item.tax)}</td>
         `}
 
         <td>${money(item.tax)}</td>
@@ -1077,13 +1091,13 @@ function createInvoice(data, copyTitle) {
     <table class="tax">
 
       <colgroup>
-        <col style="width:52%">
+        <col style="width:24%">
+        <col style="width:15%">
         <col style="width:9%">
-        <col style="width:7.5%">
-        <col style="width:7.5%">
-        <col style="width:7.5%">
-        <col style="width:7.5%">
+        <col style="width:14%">
         <col style="width:9%">
+        <col style="width:14%">
+        <col style="width:15%">
       </colgroup>
 
       <thead>
@@ -1099,7 +1113,7 @@ function createInvoice(data, copyTitle) {
             <th colspan="2">CGST</th>
             <th colspan="2">SGST/UTGST</th>
           ` : `
-            <th colspan="4">IGST</th>
+            <th colspan="2">IGST</th>
           `}
 
           <th rowspan="2">
@@ -1114,7 +1128,8 @@ function createInvoice(data, copyTitle) {
             <th>Rate</th>
             <th>Amount</th>
           ` : `
-            <th colspan="4">Rate and Amount</th>
+            <th>Rate</th>
+            <th>Amount</th>
           `}
         </tr>
 
@@ -1136,9 +1151,8 @@ function createInvoice(data, copyTitle) {
             <td></td>
             <td>${money(result.sgst)}</td>
           ` : `
-            <td colspan="4">
-              ${money(result.igst)}
-            </td>
+            <td></td>
+            <td>${money(result.igst)}</td>
           `}
 
           <td>${money(result.totalTax)}</td>
@@ -1231,7 +1245,7 @@ function createInvoice(data, copyTitle) {
 }
 
 
-/* RENDER TWO INVOICE COPIES */
+/* RENDER THREE INVOICE COPIES */
 
 function renderInvoice(data) {
 

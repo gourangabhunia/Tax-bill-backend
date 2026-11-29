@@ -221,7 +221,10 @@ body {
 /* GST SUMMARY */
 
 .tax {
-  width: 100%;
+  display: table;
+  width: 100% !important;
+  min-width: 100% !important;
+  max-width: 100%;
   border-collapse: collapse;
   table-layout: fixed;
   border: 1px solid #000;
@@ -233,9 +236,8 @@ body {
 .tax td {
   padding: 2px 3px;
   border-right: 1px solid #999;
-  font-size: 11px;
-  line-height: 1.25;
-  padding: 3px 4px;
+  font-size: 9.5px;
+  line-height: 1.2;
   vertical-align: middle;
 }
 
@@ -490,7 +492,7 @@ body {
 .party-title { font-size: 10px; }
 .goods th, .goods td { font-size: 10px; }
 .summary { font-size: 10px; }
-.tax th, .tax td { font-size: 11px; }
+.tax th, .tax td { font-size: 9.5px; }
 .tax-words { font-size: 10px; }
 .declaration, .bank { font-size: 10px; }
 .signature-box .customer-sign { font-size: 10px; }
@@ -660,9 +662,8 @@ function amountWords(number) {
 
 function calculate(data) {
 
-  const sameState =
-    String(data.buyer.state).trim().toLowerCase() ===
-    String(data.supplier.state).trim().toLowerCase();
+  // This invoice template uses CGST + SGST only.
+  const sameState = true;
 
   const rows = [];
 
@@ -719,9 +720,7 @@ function calculate(data) {
 
   const cgst = sameState ? totalTax / 2 : 0;
   const sgst = sameState ? totalTax / 2 : 0;
-  const igst = sameState ? 0 : totalTax;
-
-  const total = taxable + cgst + sgst + igst;
+  const total = taxable + cgst + sgst;
 
   const previous = Number(data.balance.previous || 0);
 
@@ -735,7 +734,6 @@ function calculate(data) {
     taxable,
     cgst,
     sgst,
-    igst,
     totalTax,
     total,
     current,
@@ -746,53 +744,28 @@ function calculate(data) {
 
 /* HSN / GST TAX SUMMARY */
 
-function taxSummary(rows, sameState) {
-
+function taxSummary(rows) {
   const groups = {};
-
   rows.forEach(item => {
-
     const key = item.hsn + "_" + item.gst;
-
-    if (!groups[key]) {
-      groups[key] = {
-        hsn: item.hsn,
-        gst: Number(item.gst),
-        taxable: 0,
-        tax: 0
-      };
-    }
-
+    if (!groups[key]) groups[key] = { hsn: item.hsn, gst: Number(item.gst), taxable: 0, tax: 0 };
     groups[key].taxable += item.amount;
     groups[key].tax += item.tax;
-
   });
-
   return Object.values(groups).map(item => {
-
     const half = item.tax / 2;
-
     return `
       <tr>
         <td>${safe(item.hsn)}</td>
         <td>${money(item.taxable)}</td>
-
-        ${sameState ? `
-          <td>${money(item.gst / 2)}%</td>
-          <td>${money(half)}</td>
-          <td>${money(item.gst / 2)}%</td>
-          <td>${money(half)}</td>
-        ` : `
-          <td>${money(item.gst)}%</td>
-          <td>${money(item.tax)}</td>
-        `}
-
+        <td>${money(item.gst / 2)}%</td>
+        <td>${money(half)}</td>
+        <td>${money(item.gst / 2)}%</td>
+        <td>${money(half)}</td>
         <td>${money(item.tax)}</td>
       </tr>
     `;
-
   }).join("");
-
 }
 
 
@@ -831,10 +804,7 @@ function createInvoice(data, copyTitle) {
 
   const result = calculate(data);
 
-  const taxRows = taxSummary(
-    result.rows,
-    result.sameState
-  );
+  const taxRows = taxSummary(result.rows);
 
   return `
 
@@ -861,7 +831,7 @@ function createInvoice(data, copyTitle) {
         <div class="company-row">
 
           <img
-            src="./tanushree logo.png"
+            src="/tanushree%20logo.png"
             class="supplier-logo"
             alt="Tanushri Enterprise Logo"
           />
@@ -1034,20 +1004,14 @@ function createInvoice(data, copyTitle) {
         </tr>
 
         <tr>
-          <td colspan="6" class="right bold">
-            ${result.sameState ? "CGST" : "IGST"}
-          </td>
-          <td class="right">
-            ${money(result.sameState ? result.cgst : result.igst)}
-          </td>
+          <td colspan="6" class="right bold">CGST</td>
+          <td class="right">${money(result.cgst)}</td>
         </tr>
 
-        ${result.sameState ? `
-          <tr>
-            <td colspan="6" class="right bold">SGST</td>
-            <td class="right">${money(result.sgst)}</td>
-          </tr>
-        ` : ""}
+        <tr>
+          <td colspan="6" class="right bold">SGST</td>
+          <td class="right">${money(result.sgst)}</td>
+        </tr>
 
         <tr class="total-row">
           <td colspan="6" class="right bold">Total</td>
@@ -1088,79 +1052,40 @@ function createInvoice(data, copyTitle) {
 
     <!-- GST SUMMARY -->
 
-    <table class="tax">
-
+    <table class="tax" style="display:table;width:100% !important;min-width:100%;max-width:100%;table-layout:fixed;">
       <colgroup>
-        <col style="width:24%">
+        <col style="width:25%">
         <col style="width:15%">
-        <col style="width:9%">
+        <col style="width:10%">
+        <col style="width:13%">
+        <col style="width:10%">
+        <col style="width:13%">
         <col style="width:14%">
-        <col style="width:9%">
-        <col style="width:14%">
-        <col style="width:15%">
       </colgroup>
-
       <thead>
-
         <tr>
           <th rowspan="2">HSN/SAC</th>
-
-          <th rowspan="2">
-            Taxable<br>Value
-          </th>
-
-          ${result.sameState ? `
-            <th colspan="2">CGST</th>
-            <th colspan="2">SGST/UTGST</th>
-          ` : `
-            <th colspan="2">IGST</th>
-          `}
-
-          <th rowspan="2">
-            Total Tax<br>Amount
-          </th>
+          <th rowspan="2">Taxable<br>Value</th>
+          <th colspan="2">CGST</th>
+          <th colspan="2">SGST/UTGST</th>
+          <th rowspan="2">Total Tax<br>Amount</th>
         </tr>
-
         <tr>
-          ${result.sameState ? `
-            <th>Rate</th>
-            <th>Amount</th>
-            <th>Rate</th>
-            <th>Amount</th>
-          ` : `
-            <th>Rate</th>
-            <th>Amount</th>
-          `}
+          <th>Rate</th><th>Amount</th><th>Rate</th><th>Amount</th>
         </tr>
-
       </thead>
-
       <tbody>
-
         ${taxRows}
-
         <tr class="total-row">
-
           <td>Total</td>
-
           <td>${money(result.taxable)}</td>
-
-          ${result.sameState ? `
-            <td></td>
-            <td>${money(result.cgst)}</td>
-            <td></td>
-            <td>${money(result.sgst)}</td>
-          ` : `
-            <td></td>
-            <td>${money(result.igst)}</td>
-          `}
-
+          <td></td>
+          <td>${money(result.cgst)}</td>
+          <td></td>
+          <td>${money(result.sgst)}</td>
           <td>${money(result.totalTax)}</td>
-
         </tr>
-
       </tbody>
-
     </table>
 
 

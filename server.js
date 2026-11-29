@@ -12,19 +12,14 @@ const PORT = process.env.PORT || 5000;
 const logoName = "tanushree logo.png";
 
 const possiblePaths = [
-  path.join(__dirname, "public", "tanushree logo.png"),
-  path.join(__dirname, "..", "public", "tanushree logo.png"),
-  path.join(process.cwd(), "public", "tanushree logo.png"),
+  path.join(__dirname, "public", logoName),
+  path.join(__dirname, logoName),
 ];
 
-const logoPath = possiblePaths.find((p) => fs.existsSync(p));
+const logoPath = possiblePaths.find((p) =>
+  fs.existsSync(p)
+);
 
-console.log("SERVER DIRECTORY:", __dirname);
-console.log("CURRENT DIRECTORY:", process.cwd());
-console.log("CHECKED LOGO PATHS:", possiblePaths);
-
-console.log("SERVER DIRECTORY:", __dirname);
-console.log("CURRENT DIRECTORY:", process.cwd());
 console.log("LOGO PATH:", logoPath || "NOT FOUND");
 
 const SUPPLIER_LOGO = logoPath

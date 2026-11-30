@@ -1084,20 +1084,30 @@ app.post("/generate-pdf", async (req, res) => {
 
     const html = buildInvoiceHtml(data);
 
-    browser = await puppeteer.launch({
-      headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage"
-      ]
-    });
+ 
+browser = await puppeteer.launch({
+  headless: true,
+  args: [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage"
+  ]
+});
 
-    const page = await browser.newPage();
+// Create a new browser page
+const page = await browser.newPage();
 
-    await page.setContent(html, {
-      waitUntil: "networkidle0"
-    });
+// Load invoice HTML
+await page.setContent(html, {
+  waitUntil: "load",
+  timeout: 60000
+});
+
+// Wait for fonts
+await page.evaluate(() =>
+  document.fonts.ready.then(() => true)
+);
+
 
     const pdf = await page.pdf({
       format: "A4",

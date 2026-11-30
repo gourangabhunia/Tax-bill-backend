@@ -1,3 +1,4 @@
+
 const express = require("express");
 const cors = require("cors");
 const puppeteer = require("puppeteer");
@@ -8,7 +9,6 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 // Logo file must be in the same folder as server.js
-// LOGO PATH
 const logoName = "tanushree logo.png";
 
 const possiblePaths = [
@@ -27,6 +27,7 @@ const SUPPLIER_LOGO = logoPath
   : "";
 
 console.log("LOGO BASE64 LENGTH:", SUPPLIER_LOGO.length);
+
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
@@ -123,6 +124,36 @@ function buildInvoiceHtml(data) {
   const bank = data.bank || {};
   const balance = data.balance || {};
 
+  // GST type is determined by place of supply.
+  const supplierStateCode = String(
+    supplier.stateCode || ""
+  ).trim();
+
+  const placeOfSupplyCode = String(
+    buyer.placeOfSupplyCode ||
+    buyer.stateCode ||
+    consignee.stateCode ||
+    ""
+  ).trim();
+
+  const normalizeState = (value) =>
+    String(value || "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+
+  const placeOfSupplyName =
+    buyer.placeOfSupply ||
+    buyer.state ||
+    consignee.state ||
+    "";
+
+  const isIntraState =
+    supplierStateCode && placeOfSupplyCode
+      ? supplierStateCode === placeOfSupplyCode
+      : normalizeState(supplier.state) ===
+        normalizeState(placeOfSupplyName);
+
   const items = Array.isArray(data.items) ? data.items : [];
   const charges = Array.isArray(data.charges) ? data.charges : [];
 
@@ -142,6 +173,7 @@ function buildInvoiceHtml(data) {
 
       const gross = qty * rate;
       const taxable = gross - (gross * discount / 100);
+      const discountAmount = gross - taxable;
       const tax = taxable * gst / 100;
 
       return {
@@ -151,6 +183,7 @@ function buildInvoiceHtml(data) {
         unit: item.unit,
         rate,
         discount,
+        discountAmount,
         gst,
         taxable,
         tax
@@ -192,9 +225,11 @@ function buildInvoiceHtml(data) {
     (sum, row) => sum + row.tax, 0
   );
 
-  // CGST + SGST
-  const cgst = totalTax / 2;
-  const sgst = totalTax / 2;
+  // INTRA-STATE: CGST + SGST
+  // INTER-STATE: IGST
+  const cgst = isIntraState ? totalTax / 2 : 0;
+  const sgst = isIntraState ? totalTax / 2 : 0;
+  const igst = isIntraState ? 0 : totalTax;
 
   const rawTotal = taxableTotal + totalTax;
   const grandTotal = Math.round(rawTotal);
@@ -233,19 +268,29 @@ function buildInvoiceHtml(data) {
     group.tax += row.tax;
   });
 
-  const taxRows = [...taxGroups.values()].map((g) => `
-    <tr>
-      <td>${safe(g.hsn)}</td>
-      <td class="num">${money(g.taxable)}</td>
-      <td class="num">${money(g.gst / 2)}%</td>
-      <td class="num">${money(g.tax / 2)}</td>
-      <td class="num">${money(g.gst / 2)}%</td>
-      <td class="num">${money(g.tax / 2)}</td>
-      <td class="num">${money(g.tax)}</td>
-    </tr>
-  `).join("");
+  // HSN TAX ROWS
+  const taxRows = [...taxGroups.values()].map((g) =>
+    isIntraState ? `
+      <tr>
+        <td>${safe(g.hsn)}</td>
+        <td class="num">${money(g.taxable)}</td>
+        <td class="num">${money(g.gst / 2)}%</td>
+        <td class="num">${money(g.tax / 2)}</td>
+        <td class="num">${money(g.gst / 2)}%</td>
+        <td class="num">${money(g.tax / 2)}</td>
+        <td class="num">${money(g.tax)}</td>
+      </tr>
+    ` : `
+      <tr>
+        <td>${safe(g.hsn)}</td>
+        <td class="num">${money(g.taxable)}</td>
+        <td class="num">${money(g.gst)}%</td>
+        <td class="num">${money(g.tax)}</td>
+      </tr>
+    `
+  ).join("");
 
-  // PRODUCT ROWS - AUTOMATIC ROW GENERATION
+  // PRODUCT ROWS
   const productRows = products.map((row, i) => `
     <tr class="product-row">
       <td class="center">${i + 1}</td>
@@ -255,11 +300,16 @@ function buildInvoiceHtml(data) {
         ${money(row.qty)} ${safe(row.unit)}
       </td>
       <td class="num">${money(row.rate)}</td>
+      <td class="center">
+        ${money(row.discount)}%<br>
+        (${money(row.discountAmount)})
+      </td>
       <td class="center">${safe(row.unit)}</td>
       <td class="num">${money(row.taxable)}</td>
     </tr>
   `).join("");
 
+  // CHARGE ROWS
   const chargeHTML = chargeRows.map((row) => `
     <tr class="charge-row">
       <td></td>
@@ -268,27 +318,25 @@ function buildInvoiceHtml(data) {
       <td></td>
       <td></td>
       <td></td>
+      <td></td>
       <td class="num">${money(row.taxable)}</td>
     </tr>
   `).join("");
 
-  const taxLines = `
+  // TAX LINES
+  const taxLines = isIntraState ? `
     <tr class="calc-line">
-      <td colspan="6" class="right">
-        <b>CGST</b>
-      </td>
-      <td class="num">
-        <b>${money(cgst)}</b>
-      </td>
+      <td colspan="7" class="right"><b>CGST</b></td>
+      <td class="num"><b>${money(cgst)}</b></td>
     </tr>
-
     <tr class="calc-line">
-      <td colspan="6" class="right">
-        <b>SGST</b>
-      </td>
-      <td class="num">
-        <b>${money(sgst)}</b>
-      </td>
+      <td colspan="7" class="right"><b>SGST</b></td>
+      <td class="num"><b>${money(sgst)}</b></td>
+    </tr>
+  ` : `
+    <tr class="calc-line">
+      <td colspan="7" class="right"><b>IGST</b></td>
+      <td class="num"><b>${money(igst)}</b></td>
     </tr>
   `;
 
@@ -297,11 +345,12 @@ function buildInvoiceHtml(data) {
     <table class="goods">
       <colgroup>
         <col style="width:5%">
-        <col style="width:43%">
+        <col style="width:36%">
         <col style="width:12%">
         <col style="width:12%">
-        <col style="width:11%">
-        <col style="width:7%">
+        <col style="width:10%">
+        <col style="width:9%">
+        <col style="width:6%">
         <col style="width:10%">
       </colgroup>
 
@@ -312,6 +361,7 @@ function buildInvoiceHtml(data) {
           <th>HSN/SAC</th>
           <th>Quantity</th>
           <th>Rate</th>
+          <th>Discount</th>
           <th>per</th>
           <th>Amount</th>
         </tr>
@@ -321,7 +371,7 @@ function buildInvoiceHtml(data) {
         ${productRows}
 
         <tr class="subtotal">
-          <td colspan="6" class="right">
+          <td colspan="7" class="right">
             Taxable Total
           </td>
           <td class="num">
@@ -333,7 +383,7 @@ function buildInvoiceHtml(data) {
         ${taxLines}
 
         <tr class="grand-row">
-          <td colspan="6" class="right">
+          <td colspan="7" class="right">
             <b>Total</b>
           </td>
           <td class="num">
@@ -345,7 +395,7 @@ function buildInvoiceHtml(data) {
   `;
 
   // FULL-WIDTH TAX SUMMARY
-  const summaryTable = `
+  const summaryTable = isIntraState ? `
     <table class="tax">
       <colgroup>
         <col style="width:20%">
@@ -365,7 +415,6 @@ function buildInvoiceHtml(data) {
           <th colspan="2">SGST/UTGST</th>
           <th rowspan="2">Total Tax<br>Amount</th>
         </tr>
-
         <tr>
           <th>Rate</th>
           <th>Amount</th>
@@ -376,23 +425,42 @@ function buildInvoiceHtml(data) {
 
       <tbody>
         ${taxRows}
-
         <tr class="total-row">
           <td><b>Total</b></td>
-          <td class="num">
-            <b>${money(taxableTotal)}</b>
-          </td>
+          <td class="num"><b>${money(taxableTotal)}</b></td>
           <td></td>
-          <td class="num">
-            <b>${money(cgst)}</b>
-          </td>
+          <td class="num"><b>${money(cgst)}</b></td>
           <td></td>
-          <td class="num">
-            <b>${money(sgst)}</b>
-          </td>
-          <td class="num">
-            <b>${money(totalTax)}</b>
-          </td>
+          <td class="num"><b>${money(sgst)}</b></td>
+          <td class="num"><b>${money(totalTax)}</b></td>
+        </tr>
+      </tbody>
+    </table>
+  ` : `
+    <table class="tax">
+      <colgroup>
+        <col style="width:25%">
+        <col style="width:20%">
+        <col style="width:15%">
+        <col style="width:40%">
+      </colgroup>
+
+      <thead>
+        <tr>
+          <th>HSN/SAC</th>
+          <th>Taxable Value</th>
+          <th>IGST Rate</th>
+          <th>IGST Amount</th>
+        </tr>
+      </thead>
+
+      <tbody>
+        ${taxRows}
+        <tr class="total-row">
+          <td><b>Total</b></td>
+          <td class="num"><b>${money(taxableTotal)}</b></td>
+          <td></td>
+          <td class="num"><b>${money(igst)}</b></td>
         </tr>
       </tbody>
     </table>
@@ -1084,30 +1152,28 @@ app.post("/generate-pdf", async (req, res) => {
 
     const html = buildInvoiceHtml(data);
 
- 
-browser = await puppeteer.launch({
-  headless: true,
-  args: [
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
-    "--disable-dev-shm-usage"
-  ]
-});
+    browser = await puppeteer.launch({
+      headless: true,
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage"
+      ]
+    });
 
-// Create a new browser page
-const page = await browser.newPage();
+    // Create a new browser page
+    const page = await browser.newPage();
 
-// Load invoice HTML
-await page.setContent(html, {
-  waitUntil: "load",
-  timeout: 60000
-});
+    // Load invoice HTML
+    await page.setContent(html, {
+      waitUntil: "load",
+      timeout: 60000
+    });
 
-// Wait for fonts
-await page.evaluate(() =>
-  document.fonts.ready.then(() => true)
-);
-
+    // Wait for fonts
+    await page.evaluate(() =>
+      document.fonts.ready.then(() => true)
+    );
 
     const pdf = await page.pdf({
       format: "A4",

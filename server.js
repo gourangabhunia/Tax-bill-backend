@@ -28,6 +28,15 @@ const SUPPLIER_LOGO = logoPath
 
 console.log("LOGO BASE64 LENGTH:", SUPPLIER_LOGO.length);
 
+// UPI QR CODE
+const qrPath = path.join(__dirname, "upi-qr.png");
+
+const UPI_QR = fs.existsSync(qrPath)
+  ? `data:image/png;base64,${fs.readFileSync(qrPath).toString("base64")}`
+  : "";
+
+console.log("UPI QR:", UPI_QR ? "LOADED" : "NOT FOUND");
+
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
@@ -343,16 +352,16 @@ function buildInvoiceHtml(data) {
   // MAIN PRODUCT TABLE
   const goodsTable = `
     <table class="goods">
-      <colgroup>
-        <col style="width:5%">
-        <col style="width:36%">
-        <col style="width:12%">
-        <col style="width:12%">
-        <col style="width:10%">
-        <col style="width:9%">
-        <col style="width:6%">
-        <col style="width:10%">
-      </colgroup>
+     <colgroup>
+  <col style="width:5%">
+  <col style="width:32%">
+  <col style="width:12%">
+  <col style="width:12%">
+  <col style="width:10%">
+  <col style="width:9%">
+  <col style="width:6%">
+  <col style="width:14%">
+</colgroup>
 
       <thead>
         <tr>
@@ -659,23 +668,38 @@ function buildInvoiceHtml(data) {
         ${safe(amountInWords(totalTax))}
       </div>
 
-      <div class="bottom">
+     <div class="bottom">
 
-        <div class="declaration">
-          <b>Declaration</b>
-          <p>${safe(data.declaration)}</p>
-        </div>
+  <!-- LEFT: DECLARATION -->
+  <div class="declaration">
+    <b>Declaration</b>
+    <p>${safe(data.declaration)}</p>
+  </div>
 
-        <div class="bank">
-          <b>Company's Bank Details</b>
+  <!-- RIGHT: BANK DETAILS + QR -->
+  <div class="bank">
 
-          <p>A/c Holder's Name: ${safe(bank.holder)}</p>
-          <p>Bank Name: ${safe(bank.name)}</p>
-          <p>A/c No.: ${safe(bank.account)}</p>
-          <p>Branch &amp; IFSC Code: ${safe(bank.branchIfsc)}</p>
-        </div>
+    <div class="bank-details">
+      <b>Company's Bank Details</b>
 
-      </div>
+      <p>A/c Holder's Name: ${safe(bank.holder)}</p>
+      <p>Bank Name: ${safe(bank.name)}</p>
+      <p>A/c No.: ${safe(bank.account)}</p>
+      <p>Branch &amp; IFSC Code: ${safe(bank.branchIfsc)}</p>
+    </div>
+
+    <div class="qr-section">
+      <img
+        src="${UPI_QR}"
+        class="upi-qr"
+        alt="UPI QR Code"
+      />
+      <b>SCAN &amp; PAY</b>
+    </div>
+
+  </div>
+
+</div>
 
       <table class="signature-box">
         <tr>
@@ -812,7 +836,7 @@ function buildInvoiceHtml(data) {
       }
 
       .company-name {
-        font-size: 11.5px;
+        font-size: 15px;
         font-weight: 700;
         margin-bottom: 4px;
       }
@@ -822,7 +846,7 @@ function buildInvoiceHtml(data) {
       .bank p {
         margin: 3px 0;
         line-height: 1.3;
-        font-size: 10.5px;
+        font-size: 12px;
       }
 
       .invoice-info {
@@ -844,7 +868,7 @@ function buildInvoiceHtml(data) {
 
       .info small {
         display: block;
-        font-size: 9.5px;
+        font-size: 10.5px;
         margin-bottom: 3px;
       }
 
@@ -894,10 +918,16 @@ function buildInvoiceHtml(data) {
         text-align: right;
       }
 
-      .num {
-        text-align: right;
-        white-space: nowrap;
-      }
+     /* Fix large amounts in Amount column */
+.goods td.num:last-child {
+  text-align: right;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  font-size: 9px;
+  padding: 3px;
+  box-sizing: border-box;
+}
 
       /* Compact table: no fixed height */
       .goods {
@@ -916,14 +946,14 @@ function buildInvoiceHtml(data) {
       }
 
       .goods th {
-        font-size: 9.5px;
+        font-size: 10.5px;
         text-align: center;
         border-bottom: 1px solid #000;
         font-weight: 700;
       }
 
       .goods td {
-        font-size: 9.5px;
+        font-size: 10.5px;
         line-height: 1.25;
       }
 
@@ -1044,33 +1074,72 @@ function buildInvoiceHtml(data) {
         font-size: 10px;
       }
 
-      .bottom {
-        display: grid;
-        grid-template-columns: 50% 50%;
-        border: 1px solid #000;
-        margin-top: 6px;
-        min-height: 90px;
-      }
+   .bottom {
+  display: grid;
+  grid-template-columns: 50% 50%;
+  width: 100%;
+  border: 1px solid #000;
+  margin-top: 6px;
+  min-height: 90px;
+}
 
-      .declaration,
-      .bank {
-        padding: 7px;
-        font-size: 10px;
-      }
+.declaration {
+  padding: 7px;
+  font-size: 10px;
+  border-right: 1px solid #000;
+  min-width: 0;
+}
 
-      .declaration {
-        border-right: 1px solid #000;
-      }
+.declaration p {
+  margin: 4px 0;
+  line-height: 1.4;
+}
 
-      .declaration p {
-        line-height: 1.4;
-        margin: 4px 0;
-      }
+.bank {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px;
+  min-width: 0;
+}
 
-      .bank p {
-        font-weight: 400;
-      }
+.bank-details {
+  flex: 1;
+  min-width: 0;
+}
 
+.bank-details p {
+  display: block;
+  margin: 3px 0;
+  font-size: 9.5px;
+  line-height: 1.3;
+}
+
+.qr-section {
+  width: 54px;
+  flex: 0 0 54px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+
+}
+
+.upi-qr {
+  width: 65px;
+  height: 65px;
+  object-fit: contain;
+}
+
+.qr-section b {
+  display: block;
+  font-size: 6px;
+  margin-top: 2px;
+  white-space: nowrap;
+}
       .signature-box {
         width: 100%;
         border: 1px solid #000;

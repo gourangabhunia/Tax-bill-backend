@@ -4,6 +4,17 @@ const cors = require("cors");
 const puppeteer = require("puppeteer");
 const fs = require("fs");
 const path = require("path");
+require("dotenv").config();
+const pool = require("./db");
+
+pool.getConnection()
+  .then((connection) => {
+    console.log("MySQL Database Connected Successfully!");
+    connection.release();
+  })
+  .catch((error) => {
+    console.error("MySQL Connection Failed:", error.message);
+  });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -39,6 +50,140 @@ console.log("UPI QR:", UPI_QR ? "LOADED" : "NOT FOUND");
 
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
+
+
+// CUSTOMER + PAYMENT TABLES
+async function ensureCustomerSchema() {
+  await pool.execute(`
+    CREATE TABLE IF NOT EXISTS customers (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      customer_key CHAR(64) NOT NULL UNIQUE,
+      name VARCHAR(255) NOT NULL,
+      phone VARCHAR(50) DEFAULT '',
+      address TEXT,
+      gstin VARCHAR(50) DEFAULT '',
+      state VARCHAR(100) DEFAULT '',
+      state_code VARCHAR(10) DEFAULT '',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ON UPDATE CURRENT_TIMESTAMP
+    )
+  `);
+
+  await pool.execute(`
+    CREATE TABLE IF NOT EXISTS customer_payments (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      customer_id INT NOT NULL,
+      amount DECIMAL(12,2) NOT NULL,
+      payment_date DATE NOT NULL,
+      note VARCHAR(500) DEFAULT '',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_customer_payments_customer (customer_id),
+      CONSTRAINT fk_customer_payments_customer
+        FOREIGN KEY (customer_id)
+        REFERENCES customers(id) ON DELETE CASCADE
+    )
+  `);
+
+  const [columns] = await pool.execute(
+    "SHOW COLUMNS FROM invoices LIKE 'customer_id'"
+  );
+
+  if (columns.length === 0) {
+    await pool.execute(
+      "ALTER TABLE invoices ADD COLUMN customer_id INT NULL"
+    );
+  }
+
+  console.log("Customer and payment tables are ready.");
+}
+
+function customerIdentity(buyer = {}) {
+  const crypto = require("crypto");
+
+  const gstin = String(buyer.gstin || "").trim().toUpperCase();
+  const name = String(buyer.name || "").trim().toLowerCase();
+  const phone = String(buyer.phone || "").replace(/\D/g, "");
+
+  const identity = gstin || phone || name;
+
+  return crypto.createHash("sha256")
+    .update(identity)
+    .digest("hex");
+}
+
+async function upsertCustomer(buyer = {}) {
+  const name = String(buyer.name || "").trim();
+
+  if (!name) return null;
+
+  const key = customerIdentity(buyer);
+
+  await pool.execute(`
+    INSERT INTO customers
+      (customer_key, name, phone, address, gstin, state, state_code)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE
+      name = VALUES(name),
+      phone = VALUES(phone),
+      address = VALUES(address),
+      gstin = VALUES(gstin),
+      state = VALUES(state),
+      state_code = VALUES(state_code)
+  `, [
+    key,
+    name,
+    buyer.phone || "",
+    buyer.address || "",
+    buyer.gstin || "",
+    buyer.state || "",
+    buyer.stateCode || ""
+  ]);
+
+  const [rows] = await pool.execute(
+    "SELECT id FROM customers WHERE customer_key = ?",
+    [key]
+  );
+
+  return rows[0]?.id || null;
+}
+
+
+async function migrateOldInvoicesToCustomers() {
+  const [invoices] = await pool.execute(`
+    SELECT id, invoice_data
+    FROM invoices
+    WHERE customer_id IS NULL
+  `);
+
+  for (const invoice of invoices) {
+    try {
+      let data = invoice.invoice_data;
+
+      if (typeof data === "string") {
+        data = JSON.parse(data);
+      }
+
+      const buyer = data?.buyer || {};
+      const customerId = await upsertCustomer(buyer);
+
+      if (customerId) {
+        await pool.execute(
+          "UPDATE invoices SET customer_id = ? WHERE id = ?",
+          [customerId, invoice.id]
+        );
+      }
+    } catch (error) {
+      console.error(
+        `Invoice migration failed for ID ${invoice.id}:`,
+        error.message
+      );
+    }
+  }
+
+  console.log("Old invoice customer migration completed.");
+}
+
 
 app.get("/", (req, res) => {
   res.json({
@@ -1263,6 +1408,124 @@ app.post("/generate-pdf", async (req, res) => {
       data.invoice?.number || "GST"
     ).replace(/[^a-zA-Z0-9_-]/g, "_");
 
+
+    // Prepare invoice information
+    const invoiceNumber = String(data.invoice?.number || "").trim();
+
+    if (!invoiceNumber) {
+      return res.status(400).json({
+        success: false,
+        message: "Invoice number is required"
+      });
+    }
+
+    const fileName = `Invoice-${invoiceNo}.pdf`;
+
+    // Convert invoice date to MySQL DATE format
+    const rawDate = String(data.invoice?.date || "").trim();
+    let mysqlDate = null;
+
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      mysqlDate = rawDate;
+    } else {
+      const match = rawDate.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+
+      if (match) {
+        mysqlDate = `${match[3]}-${match[2].padStart(2, "0")}-${match[1].padStart(2, "0")}`;
+      }
+    }
+
+    // Calculate invoice totals
+    const rows = [
+      ...(data.items || [])
+        .filter(x => String(x.description || "").trim())
+        .map(x => {
+          const taxable = Math.max(0, num(x.qty)) *
+            Math.max(0, num(x.rate)) *
+            (1 - Math.min(100, Math.max(0, num(x.discount))) / 100);
+
+          return {
+            taxable,
+            tax: taxable * Math.max(0, num(x.gst)) / 100
+          };
+        }),
+
+      ...(data.charges || [])
+        .filter(x => String(x.name || "").trim())
+        .map(x => {
+          const taxable = Math.max(0, num(x.amount));
+
+          return {
+            taxable,
+            tax: taxable * Math.max(0, num(x.gst)) / 100
+          };
+        })
+    ];
+
+    const taxableAmount = rows.reduce((s, x) => s + x.taxable, 0);
+    const gstAmount = rows.reduce((s, x) => s + x.tax, 0);
+    const grandTotal = Math.round(taxableAmount + gstAmount);
+
+    // Create permanent PDF storage folder
+    const storageDir = path.join(__dirname, "storage", "invoices");
+
+    fs.mkdirSync(storageDir, { recursive: true });
+
+    const filePath = path.join(storageDir, fileName);
+    const relativePath = path.join("storage", "invoices", fileName);
+
+    // Do not overwrite an existing PDF
+    if (fs.existsSync(filePath)) {
+      return res.status(409).json({
+        success: false,
+        message: "This invoice PDF already exists. Use a new invoice number."
+      });
+    }
+
+    // Save PDF on server
+    fs.writeFileSync(filePath, pdf);
+
+    try {
+
+      const customerId = await upsertCustomer(data.buyer || {});
+      // Save complete invoice record in MySQL
+      await pool.execute(
+         `INSERT INTO invoices (
+    invoice_number,
+    customer_name,
+    customer_gstin,
+    customer_id,
+    invoice_date,
+    taxable_amount,
+    gst_amount,
+    grand_total,
+    payment_status,
+    invoice_data,
+    pdf_path
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          invoiceNumber,
+          data.buyer?.name || "",
+          data.buyer?.gstin || "",
+          customerId,
+          mysqlDate,
+          taxableAmount.toFixed(2),
+          gstAmount.toFixed(2),
+          grandTotal.toFixed(2),
+          "Pending",
+          JSON.stringify(data),
+          relativePath
+        ]
+      );
+    } catch (dbError) {
+      fs.unlinkSync(filePath);
+      throw dbError;
+    }
+
+    console.log("Invoice saved:", invoiceNumber);
+    console.log("PDF saved:", filePath);
+
+
     res.setHeader("Content-Type", "application/pdf");
 
     res.setHeader(
@@ -1287,6 +1550,468 @@ app.post("/generate-pdf", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`GST Invoice Server running on port ${PORT}`);
+
+// DASHBOARD STATISTICS API
+app.get("/dashboard/stats", async (req, res) => {
+  try {
+    const [rows] = await pool.execute(`
+      SELECT
+        COUNT(*) AS totalInvoices,
+        COALESCE(SUM(grand_total), 0) AS totalSales,
+
+        (
+          SELECT COALESCE(SUM(amount), 0)
+          FROM customer_payments
+        ) AS paidAmount,
+
+        GREATEST(
+          COALESCE(SUM(grand_total), 0) -
+          (
+            SELECT COALESCE(SUM(amount), 0)
+            FROM customer_payments
+          ),
+          0
+        ) AS pendingAmount
+
+      FROM invoices
+    `);
+
+    res.json({
+      success: true,
+      stats: rows[0]
+    });
+
+  } catch (error) {
+    console.error("Dashboard Stats Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
 });
+
+
+
+// SAVED INVOICES API
+app.get("/invoices", async (req, res) => {
+  try {
+    const search = String(req.query.search || "").trim();
+    const limit = Math.min(
+      100,
+      Math.max(1, Number(req.query.limit) || 50)
+    );
+
+    const [rows] = await pool.execute(`
+      SELECT id, invoice_number, customer_name, customer_gstin,
+      invoice_date, generated_at, taxable_amount, gst_amount,
+      grand_total, payment_status
+      FROM invoices
+      WHERE (? = '' OR invoice_number LIKE ? OR customer_name LIKE ?)
+      ORDER BY id DESC
+      LIMIT ${limit}
+    `, [search, `%${search}%`, `%${search}%`]);
+
+    res.json({
+      success: true,
+      invoices: rows
+    });
+
+  } catch (error) {
+    console.error("Invoice History Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+
+// DOWNLOAD OLD INVOICE PDF
+app.get("/invoices/:id/pdf", async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid invoice ID"
+      });
+    }
+
+    const [rows] = await pool.execute(
+      "SELECT invoice_number, pdf_path FROM invoices WHERE id = ?",
+      [id]
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Invoice not found"
+      });
+    }
+
+    const storageFolder = path.resolve(__dirname, "storage", "invoices");
+    const filePath = path.resolve(__dirname, rows[0].pdf_path);
+
+    if (!filePath.startsWith(storageFolder + path.sep)) {
+      return res.status(403).json({
+        success: false,
+        message: "Invalid PDF path"
+      });
+    }
+
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({
+        success: false,
+        message: "PDF file not found"
+      });
+    }
+
+    res.download(
+      filePath,
+      `Invoice-${rows[0].invoice_number}.pdf`
+    );
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+// DELETE INVOICE API
+app.delete("/invoices/:id", async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid invoice ID"
+      });
+    }
+
+    const [rows] = await pool.execute(
+      "SELECT invoice_number, pdf_path FROM invoices WHERE id = ?",
+      [id]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Invoice not found"
+      });
+    }
+
+    const invoice = rows[0];
+
+    // Delete database record
+    await pool.execute(
+      "DELETE FROM invoices WHERE id = ?",
+      [id]
+    );
+
+    // Delete saved PDF from storage
+    if (invoice.pdf_path) {
+      const storageFolder = path.resolve(
+        __dirname, "storage", "invoices"
+      );
+
+      const filePath = path.resolve(
+        __dirname, invoice.pdf_path
+      );
+
+      if (
+        filePath.startsWith(storageFolder + path.sep) &&
+        fs.existsSync(filePath)
+      ) {
+        fs.unlinkSync(filePath);
+      }
+    }
+
+    res.json({
+      success: true,
+      message: "Invoice deleted successfully"
+    });
+
+  } catch (error) {
+    console.error("Delete Invoice Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+
+// ================= CUSTOMER MANAGEMENT APIs =================
+
+// 1. GET ALL CUSTOMERS
+app.get("/customers", async (req, res) => {
+  try {
+    const search = String(req.query.search || "").trim();
+
+    const [customers] = await pool.execute(`
+      SELECT
+        c.id,
+        c.name,
+        c.phone,
+        c.address,
+        c.gstin,
+        COALESCE(i.total_purchase, 0) AS total_purchase,
+        COALESCE(i.total_invoices, 0) AS total_invoices,
+        COALESCE(p.total_paid, 0) AS total_paid,
+        GREATEST(
+          COALESCE(i.total_purchase, 0) -
+          COALESCE(p.total_paid, 0), 0
+        ) AS remaining_due
+      FROM customers c
+      LEFT JOIN (
+        SELECT
+          customer_id,
+          SUM(grand_total) AS total_purchase,
+          COUNT(*) AS total_invoices
+        FROM invoices
+        WHERE customer_id IS NOT NULL
+        GROUP BY customer_id
+      ) i ON i.customer_id = c.id
+      LEFT JOIN (
+        SELECT customer_id, SUM(amount) AS total_paid
+        FROM customer_payments
+        GROUP BY customer_id
+      ) p ON p.customer_id = c.id
+      WHERE (
+        ? = '' OR c.name LIKE ? OR
+        c.phone LIKE ? OR c.gstin LIKE ?
+      )
+      ORDER BY c.name ASC
+    `, [search, `%${search}%`, `%${search}%`, `%${search}%`]);
+
+    res.json({ success: true, customers });
+  } catch (error) {
+    console.error("Customers API:", error);
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+
+ // DELETE CUSTOMER API
+app.delete("/customers/:id", async (req, res) => {
+  let connection;
+
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid customer ID"
+      });
+    }
+
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    const [customer] = await connection.execute(
+      "SELECT id FROM customers WHERE id = ?",
+      [id]
+    );
+
+    if (!customer.length) {
+      await connection.rollback();
+
+      return res.status(404).json({
+        success: false,
+        message: "Customer not found"
+      });
+    }
+
+    // Keep invoices safe
+    await connection.execute(
+      "UPDATE invoices SET customer_id = NULL WHERE customer_id = ?",
+      [id]
+    );
+
+    // Delete customer and related payment history
+    await connection.execute(
+      "DELETE FROM customers WHERE id = ?",
+      [id]
+    );
+
+    await connection.commit();
+
+    res.json({
+      success: true,
+      message: "Customer deleted successfully"
+    });
+
+  } catch (error) {
+    if (connection) await connection.rollback();
+
+    console.error("Delete Customer Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+
+
+// 2. GET CUSTOMER FULL DETAILS + INVOICES + PAYMENTS
+app.get("/customers/:id", async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid customer ID"
+      });
+    }
+
+    const [customers] = await pool.execute(
+      "SELECT * FROM customers WHERE id = ?",
+      [id]
+    );
+
+    if (!customers.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Customer not found"
+      });
+    }
+
+    const [invoices] = await pool.execute(`
+      SELECT
+        id, invoice_number, invoice_date,
+        taxable_amount, gst_amount, grand_total,
+        pdf_path
+      FROM invoices
+      WHERE customer_id = ?
+      ORDER BY invoice_date DESC, id DESC
+    `, [id]);
+
+    const [payments] = await pool.execute(`
+      SELECT id, amount, payment_date, note, created_at
+      FROM customer_payments
+      WHERE customer_id = ?
+      ORDER BY payment_date DESC, id DESC
+    `, [id]);
+
+    const totalPurchase = invoices.reduce(
+      (sum, item) => sum + Number(item.grand_total || 0), 0
+    );
+
+    const totalPaid = payments.reduce(
+      (sum, item) => sum + Number(item.amount || 0), 0
+    );
+
+    res.json({
+      success: true,
+      customer: customers[0],
+      invoices,
+      payments,
+      summary: {
+        totalPurchase,
+        totalPaid,
+        remainingDue: Math.max(0, totalPurchase - totalPaid)
+      }
+    });
+  } catch (error) {
+    console.error("Customer Details API:", error);
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+
+// 3. ADD CUSTOMER PAYMENT
+app.post("/customers/:id/payments", async (req, res) => {
+  try {
+    const customerId = Number(req.params.id);
+    const amount = Number(req.body.amount);
+    const paymentDate = String(req.body.payment_date || "").trim();
+    const note = String(req.body.note || "").trim();
+
+    if (!Number.isInteger(customerId) || customerId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid customer ID"
+      });
+    }
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid payment amount"
+      });
+    }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDate)) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment date must be YYYY-MM-DD"
+      });
+    }
+
+    const [customers] = await pool.execute(
+      "SELECT id FROM customers WHERE id = ?",
+      [customerId]
+    );
+
+    if (!customers.length) {
+      return res.status(404).json({
+        success: false,
+        message: "Customer not found"
+      });
+    }
+
+    await pool.execute(`
+      INSERT INTO customer_payments
+        (customer_id, amount, payment_date, note)
+      VALUES (?, ?, ?, ?)
+    `, [customerId, amount.toFixed(2), paymentDate, note]);
+
+    res.json({
+      success: true,
+      message: "Payment added successfully"
+    });
+  } catch (error) {
+    console.error("Add Payment API:", error);
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+
+async function startServer() {
+  try {
+    await ensureCustomerSchema();
+    await migrateOldInvoicesToCustomers();
+
+    app.listen(PORT, () => {
+      console.log(`GST Invoice Server running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error("Server startup failed:", error);
+    process.exit(1);
+  }
+}
+
+startServer();

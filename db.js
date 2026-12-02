@@ -3,10 +3,17 @@ const mysql = require("mysql2/promise");
 const fs = require("fs");
 const path = require("path");
 
-const caPath = path.resolve(
-  __dirname,
-  process.env.DB_CA_PATH
-);
+const caFile = process.env.DB_CA_PATH;
+
+if (!caFile) {
+  throw new Error("DB_CA_PATH environment variable is missing");
+}
+
+const caPath = path.resolve(__dirname, caFile);
+
+if (!fs.existsSync(caPath)) {
+  throw new Error(`TiDB CA certificate not found: ${caPath}`);
+}
 
 const pool = mysql.createPool({
   host: process.env.DB_HOST,

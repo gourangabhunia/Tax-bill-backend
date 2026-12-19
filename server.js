@@ -1,9 +1,14 @@
-
 const express = require("express");
 const cors = require("cors");
 const puppeteer = require("puppeteer");
 const fs = require("fs");
 const path = require("path");
+const {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  DeleteObjectCommand
+} = require("@aws-sdk/client-s3");
 require("dotenv").config();
 const pool = require("./db");
 
@@ -18,6 +23,88 @@ pool.getConnection()
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+
+// Backblaze B2 persistent PDF storage (S3-compatible API).
+// Configure B2_* environment variables locally and on Render.
+const b2Configured = Boolean(
+  process.env.B2_KEY_ID &&
+  process.env.B2_APPLICATION_KEY &&
+  process.env.B2_BUCKET_NAME &&
+  process.env.B2_ENDPOINT &&
+  process.env.B2_REGION
+);
+
+const b2 = b2Configured
+  ? new S3Client({
+      region: process.env.B2_REGION,
+      endpoint: process.env.B2_ENDPOINT,
+      forcePathStyle: true,
+      credentials: {
+        accessKeyId: process.env.B2_KEY_ID,
+        secretAccessKey: process.env.B2_APPLICATION_KEY
+      }
+    })
+  : null;
+
+async function savePdfFile(buffer, key) {
+  if (b2Configured) {
+    await b2.send(new PutObjectCommand({
+      Bucket: process.env.B2_BUCKET_NAME,
+      Key: key,
+      Body: buffer,
+      ContentType: "application/pdf"
+    }));
+    return key;
+  }
+
+  const storageDir = path.join(__dirname, "storage", "invoices");
+  fs.mkdirSync(storageDir, { recursive: true });
+  const localPath = path.join(storageDir, path.basename(key));
+  fs.writeFileSync(localPath, buffer);
+  return path.join("storage", "invoices", path.basename(key));
+}
+
+async function getPdfFile(filePath) {
+  if (b2Configured && String(filePath).startsWith("invoices/")) {
+    const result = await b2.send(new GetObjectCommand({
+      Bucket: process.env.B2_BUCKET_NAME,
+      Key: filePath
+    }));
+    const chunks = [];
+    for await (const chunk of result.Body) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  }
+
+  const storageFolder = path.resolve(__dirname, "storage", "invoices");
+  const localPath = path.resolve(__dirname, filePath);
+  if (!localPath.startsWith(storageFolder + path.sep)) {
+    throw new Error("Invalid local PDF path");
+  }
+  if (!fs.existsSync(localPath)) {
+    const error = new Error("PDF file not found");
+    error.code = "ENOENT";
+    throw error;
+  }
+  return fs.readFileSync(localPath);
+}
+
+async function deletePdfFile(filePath) {
+  if (!filePath) return;
+
+  if (b2Configured && String(filePath).startsWith("invoices/")) {
+    await b2.send(new DeleteObjectCommand({
+      Bucket: process.env.B2_BUCKET_NAME,
+      Key: filePath
+    }));
+    return;
+  }
+
+  const storageFolder = path.resolve(__dirname, "storage", "invoices");
+  const localPath = path.resolve(__dirname, filePath);
+  if (localPath.startsWith(storageFolder + path.sep) && fs.existsSync(localPath)) {
+    fs.unlinkSync(localPath);
+  }
+}
 
 // Logo file must be in the same folder as server.js
 const logoName = "tanushree logo.png";
@@ -50,6 +137,11 @@ console.log("UPI QR:", UPI_QR ? "LOADED" : "NOT FOUND");
 
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
+
+console.log(
+  "PDF storage:",
+  b2Configured ? "Backblaze B2 persistent storage" : "Local storage (not persistent on Render Free)"
+);
 
 
 // CUSTOMER + PAYMENT TABLES
@@ -1421,6 +1513,17 @@ app.post("/generate-pdf", async (req, res) => {
 
     const fileName = `Invoice-${invoiceNo}.pdf`;
 
+    const [existingInvoice] = await pool.execute(
+      "SELECT id FROM invoices WHERE invoice_number = ? LIMIT 1",
+      [invoiceNumber]
+    );
+    if (existingInvoice.length) {
+      return res.status(409).json({
+        success: false,
+        message: "This invoice number already exists. Use a new invoice number."
+      });
+    }
+
     // Convert invoice date to MySQL DATE format
     const rawDate = String(data.invoice?.date || "").trim();
     let mysqlDate = null;
@@ -1466,27 +1569,20 @@ app.post("/generate-pdf", async (req, res) => {
     const gstAmount = rows.reduce((s, x) => s + x.tax, 0);
     const grandTotal = Math.round(taxableAmount + gstAmount);
 
-    // Create permanent PDF storage folder
     const storageDir = path.join(__dirname, "storage", "invoices");
-
-    fs.mkdirSync(storageDir, { recursive: true });
-
     const filePath = path.join(storageDir, fileName);
-    const relativePath = path.join("storage", "invoices", fileName);
+    const objectKey = `invoices/${fileName}`;
 
-    // Do not overwrite an existing PDF
-    if (fs.existsSync(filePath)) {
+    if (!b2Configured && fs.existsSync(filePath)) {
       return res.status(409).json({
         success: false,
         message: "This invoice PDF already exists. Use a new invoice number."
       });
     }
 
-    // Save PDF on server
-    fs.writeFileSync(filePath, pdf);
+    const savedPdfPath = await savePdfFile(pdf, objectKey);
 
     try {
-
       const customerId = await upsertCustomer(data.buyer || {});
       // Save complete invoice record in MySQL
       await pool.execute(
@@ -1514,16 +1610,16 @@ app.post("/generate-pdf", async (req, res) => {
           grandTotal.toFixed(2),
           "Pending",
           JSON.stringify(data),
-          relativePath
+          savedPdfPath
         ]
       );
     } catch (dbError) {
-      fs.unlinkSync(filePath);
+      await deletePdfFile(savedPdfPath).catch(() => {});
       throw dbError;
     }
 
     console.log("Invoice saved:", invoiceNumber);
-    console.log("PDF saved:", filePath);
+    console.log("PDF saved:", savedPdfPath, b2Configured ? "(Backblaze B2)" : "(local storage)");
 
 
     res.setHeader("Content-Type", "application/pdf");
@@ -1604,7 +1700,14 @@ app.get("/invoices", async (req, res) => {
 
     const [rows] = await pool.execute(`
       SELECT id, invoice_number, customer_name, customer_gstin,
-      invoice_date, generated_at, taxable_amount, gst_amount,
+      COALESCE(
+        invoice_date,
+        STR_TO_DATE(
+          JSON_UNQUOTE(JSON_EXTRACT(invoice_data, '$.invoice.date')),
+          '%Y-%m-%d'
+        )
+      ) AS invoice_date,
+      generated_at, taxable_amount, gst_amount,
       grand_total, payment_status
       FROM invoices
       WHERE (? = '' OR invoice_number LIKE ? OR customer_name LIKE ?)
@@ -1627,6 +1730,182 @@ app.get("/invoices", async (req, res) => {
   }
 });
 
+
+// GET ONE INVOICE INCLUDING ITS SAVED FORM DATA (USED BY EDIT)
+app.get("/invoices/:id", async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid invoice ID" });
+    }
+    const [rows] = await pool.execute(
+      "SELECT id, invoice_number, invoice_date, invoice_data FROM invoices WHERE id = ? LIMIT 1",
+      [id]
+    );
+    if (!rows.length) {
+      return res.status(404).json({ success: false, message: "Invoice not found" });
+    }
+    return res.json({ success: true, invoice: rows[0] });
+  } catch (error) {
+    console.error("Get Invoice For Edit Error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// UPDATE EXISTING INVOICE AND REGENERATE ITS THREE-COPY PDF
+app.put("/invoices/:id", async (req, res) => {
+  let browser;
+  let tempPath = null;
+  try {
+    const id = Number(req.params.id);
+    const data = req.body;
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid invoice ID" });
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return res.status(400).json({ success: false, message: "Invalid invoice data." });
+    }
+    const [existingRows] = await pool.execute(
+      "SELECT invoice_number, pdf_path, invoice_date, invoice_data FROM invoices WHERE id = ? LIMIT 1",
+      [id]
+    );
+    if (!existingRows.length) {
+      return res.status(404).json({ success: false, message: "Invoice not found" });
+    }
+
+    // Merge submitted changes over the saved invoice. Omitted fields remain unchanged.
+    const savedDataRaw = existingRows[0].invoice_data;
+    let savedData = {};
+    try {
+      savedData = typeof savedDataRaw === "string"
+        ? JSON.parse(savedDataRaw || "{}")
+        : (savedDataRaw || {});
+    } catch (parseError) {
+      return res.status(500).json({
+        success: false,
+        message: "Saved invoice data could not be read."
+      });
+    }
+
+    const mergeInvoiceData = (original, changes) => {
+      if (changes === undefined) return original;
+      if (
+        original && changes &&
+        typeof original === "object" && typeof changes === "object" &&
+        !Array.isArray(original) && !Array.isArray(changes)
+      ) {
+        const merged = { ...original };
+        for (const [key, value] of Object.entries(changes)) {
+          merged[key] = mergeInvoiceData(original[key], value);
+        }
+        return merged;
+      }
+      // Arrays (items/charges) are replaced only when the client sends them.
+      return changes;
+    };
+
+    const mergedData = mergeInvoiceData(savedData, data);
+
+    // Do not accidentally erase the existing invoice date if the edit form submits it blank.
+    if (!mergedData.invoice) mergedData.invoice = {};
+    if (!String(mergedData.invoice.date || "").trim()) {
+      const oldDate = existingRows[0].invoice_date;
+      if (oldDate) {
+        mergedData.invoice.date = String(oldDate).slice(0, 10);
+      } else if (savedData.invoice?.date) {
+        mergedData.invoice.date = savedData.invoice.date;
+      }
+    }
+
+    if (!Array.isArray(mergedData.items)) mergedData.items = [];
+    if (!Array.isArray(mergedData.charges)) mergedData.charges = [];
+
+    const invoiceNumber = String(mergedData.invoice?.number || "").trim();
+    if (!invoiceNumber) {
+      return res.status(400).json({ success: false, message: "Invoice number is required" });
+    }
+    const [duplicates] = await pool.execute(
+      "SELECT id FROM invoices WHERE invoice_number = ? AND id <> ? LIMIT 1",
+      [invoiceNumber, id]
+    );
+    if (duplicates.length) {
+      return res.status(409).json({ success: false, message: "Another invoice already uses this invoice number." });
+    }
+
+    const html = buildInvoiceHtml(mergedData);
+    browser = await puppeteer.launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+    });
+    const page = await browser.newPage();
+    await page.setContent(html, { waitUntil: "load", timeout: 60000 });
+    await page.evaluate(() => document.fonts.ready.then(() => true));
+    const pdf = await page.pdf({
+      format: "A4", printBackground: true, preferCSSPageSize: true,
+      margin: { top: 0, right: 0, bottom: 0, left: 0 }
+    });
+    await browser.close();
+    browser = null;
+
+    const safeInvoiceNo = invoiceNumber.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const fileName = `Invoice-${safeInvoiceNo}.pdf`;
+    const objectKey = `invoices/${fileName}`;
+    const oldPdfPath = existingRows[0].pdf_path || "";
+    const savedPdfPath = await savePdfFile(pdf, objectKey);
+
+    const rawDate = String(mergedData.invoice?.date || "").trim();
+    let mysqlDate = null;
+    if (/^\\d{4}-\\d{2}-\\d{2}$/.test(rawDate)) mysqlDate = rawDate;
+    else {
+      const match = rawDate.match(/^(\\d{1,2})[/-](\\d{1,2})[/-](\\d{4})$/);
+      if (match) mysqlDate = `${match[3]}-${match[2].padStart(2, "0")}-${match[1].padStart(2, "0")}`;
+    }
+
+    const rows = [
+      ...(mergedData.items || []).filter(x => String(x.description || "").trim()).map(x => {
+        const taxable = Math.max(0, num(x.qty)) * Math.max(0, num(x.rate)) * (1 - Math.min(100, Math.max(0, num(x.discount))) / 100);
+        return { taxable, tax: taxable * Math.max(0, num(x.gst)) / 100 };
+      }),
+      ...(mergedData.charges || []).filter(x => String(x.name || "").trim()).map(x => {
+        const taxable = Math.max(0, num(x.amount));
+        return { taxable, tax: taxable * Math.max(0, num(x.gst)) / 100 };
+      })
+    ];
+    const taxableAmount = rows.reduce((sum, row) => sum + row.taxable, 0);
+    const gstAmount = rows.reduce((sum, row) => sum + row.tax, 0);
+    const grandTotal = Math.round(taxableAmount + gstAmount);
+    const customerId = await upsertCustomer(mergedData.buyer || {});
+
+    await pool.execute(`
+      UPDATE invoices SET
+        invoice_number = ?, customer_name = ?, customer_gstin = ?, customer_id = ?,
+        invoice_date = ?, taxable_amount = ?, gst_amount = ?, grand_total = ?,
+        invoice_data = ?, pdf_path = ?
+      WHERE id = ?
+    `, [
+      invoiceNumber, mergedData.buyer?.name || "", mergedData.buyer?.gstin || "", customerId,
+      mysqlDate, taxableAmount.toFixed(2), gstAmount.toFixed(2), grandTotal.toFixed(2),
+      JSON.stringify(mergedData), savedPdfPath, id
+    ]);
+
+    // Remove the previous stored PDF if its key/path changed.
+    if (oldPdfPath && oldPdfPath !== savedPdfPath) {
+      await deletePdfFile(oldPdfPath).catch((cleanupError) => {
+        console.error("Old PDF cleanup failed:", cleanupError.message);
+      });
+    }
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    return res.send(pdf);
+  } catch (error) {
+    console.error("Update Invoice Error:", error);
+    if (tempPath && fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    return res.status(500).json({ success: false, message: "Invoice update failed", error: error.message });
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+  }
+});
 
 // DOWNLOAD OLD INVOICE PDF
 app.get("/invoices/:id/pdf", async (req, res) => {
@@ -1652,27 +1931,13 @@ app.get("/invoices/:id/pdf", async (req, res) => {
       });
     }
 
-    const storageFolder = path.resolve(__dirname, "storage", "invoices");
-    const filePath = path.resolve(__dirname, rows[0].pdf_path);
-
-    if (!filePath.startsWith(storageFolder + path.sep)) {
-      return res.status(403).json({
-        success: false,
-        message: "Invalid PDF path"
-      });
-    }
-
-    if (!fs.existsSync(filePath)) {
-      return res.status(404).json({
-        success: false,
-        message: "PDF file not found"
-      });
-    }
-
-    res.download(
-      filePath,
-      `Invoice-${rows[0].invoice_number}.pdf`
+    const pdfBuffer = await getPdfFile(rows[0].pdf_path);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="Invoice-${rows[0].invoice_number}.pdf"`
     );
+    return res.send(pdfBuffer);
   } catch (error) {
     console.error(error);
     res.status(500).json({
@@ -1714,23 +1979,8 @@ app.delete("/invoices/:id", async (req, res) => {
       [id]
     );
 
-    // Delete saved PDF from storage
-    if (invoice.pdf_path) {
-      const storageFolder = path.resolve(
-        __dirname, "storage", "invoices"
-      );
-
-      const filePath = path.resolve(
-        __dirname, invoice.pdf_path
-      );
-
-      if (
-        filePath.startsWith(storageFolder + path.sep) &&
-        fs.existsSync(filePath)
-      ) {
-        fs.unlinkSync(filePath);
-      }
-    }
+    // Delete saved PDF from R2 or local storage.
+    await deletePdfFile(invoice.pdf_path);
 
     res.json({
       success: true,
@@ -1895,12 +2145,30 @@ app.get("/customers/:id", async (req, res) => {
 
     const [invoices] = await pool.execute(`
       SELECT
-        id, invoice_number, invoice_date,
-        taxable_amount, gst_amount, grand_total,
+        id,
+        invoice_number,
+        COALESCE(
+          invoice_date,
+          STR_TO_DATE(
+            JSON_UNQUOTE(JSON_EXTRACT(invoice_data, '$.invoice.date')),
+            '%Y-%m-%d'
+          )
+        ) AS invoice_date,
+        taxable_amount,
+        gst_amount,
+        grand_total,
         pdf_path
       FROM invoices
       WHERE customer_id = ?
-      ORDER BY invoice_date DESC, id DESC
+      ORDER BY
+        COALESCE(
+          invoice_date,
+          STR_TO_DATE(
+            JSON_UNQUOTE(JSON_EXTRACT(invoice_data, '$.invoice.date')),
+            '%Y-%m-%d'
+          )
+        ) DESC,
+        id DESC
     `, [id]);
 
     const [payments] = await pool.execute(`

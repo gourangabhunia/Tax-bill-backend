@@ -156,6 +156,7 @@ async function ensureCustomerSchema() {
       gstin VARCHAR(50) DEFAULT '',
       state VARCHAR(100) DEFAULT '',
       state_code VARCHAR(10) DEFAULT '',
+      consignee_data JSON NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         ON UPDATE CURRENT_TIMESTAMP
@@ -176,6 +177,13 @@ async function ensureCustomerSchema() {
         REFERENCES customers(id) ON DELETE CASCADE
     )
   `);
+
+  const [customerColumns] = await pool.execute(
+    "SHOW COLUMNS FROM customers LIKE 'consignee_data'"
+  );
+  if (customerColumns.length === 0) {
+    await pool.execute("ALTER TABLE customers ADD COLUMN consignee_data JSON NULL");
+  }
 
   const [columns] = await pool.execute(
     "SHOW COLUMNS FROM invoices LIKE 'customer_id'"
@@ -2001,6 +2009,42 @@ app.delete("/invoices/:id", async (req, res) => {
 // ================= CUSTOMER MANAGEMENT APIs =================
 
 // 1. GET ALL CUSTOMERS
+app.post("/customers", async (req, res) => {
+  try {
+    const buyer = req.body?.buyer || {};
+    const consignee = req.body?.consignee || buyer;
+    const name = String(buyer.name || "").trim();
+    if (!name) {
+      return res.status(400).json({ success: false, message: "Customer name is required." });
+    }
+
+    const customerId = await upsertCustomer(buyer);
+    if (!customerId) {
+      return res.status(400).json({ success: false, message: "Customer could not be saved." });
+    }
+
+    await pool.execute(
+      "UPDATE customers SET consignee_data = ? WHERE id = ?",
+      [JSON.stringify(consignee), customerId]
+    );
+
+    const [rows] = await pool.execute(
+      "SELECT * FROM customers WHERE id = ?",
+      [customerId]
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "Customer saved successfully.",
+      customer: rows[0]
+    });
+  } catch (error) {
+    console.error("Create customer error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+
 app.get("/customers", async (req, res) => {
   try {
     const search = String(req.query.search || "").trim();
@@ -2051,6 +2095,60 @@ app.get("/customers", async (req, res) => {
   }
 });
 
+
+// UPDATE CUSTOMER MASTER PROFILE
+app.put("/customers/:id", async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid customer ID" });
+    }
+
+    const buyer = req.body?.buyer || {};
+    const consignee = req.body?.consignee || buyer;
+    const name = String(buyer.name || "").trim();
+    if (!name) {
+      return res.status(400).json({ success: false, message: "Customer name is required." });
+    }
+
+    const [existing] = await pool.execute("SELECT id FROM customers WHERE id = ?", [id]);
+    if (!existing.length) {
+      return res.status(404).json({ success: false, message: "Customer not found." });
+    }
+
+    const key = customerIdentity(buyer);
+    const [duplicate] = await pool.execute(
+      "SELECT id FROM customers WHERE customer_key = ? AND id <> ?",
+      [key, id]
+    );
+    if (duplicate.length) {
+      return res.status(409).json({ success: false, message: "Another customer already uses these identity details. Open that customer profile instead." });
+    }
+
+    await pool.execute(`
+      UPDATE customers
+      SET customer_key = ?, name = ?, phone = ?, address = ?, gstin = ?,
+          state = ?, state_code = ?, consignee_data = ?
+      WHERE id = ?
+    `, [
+      key,
+      name,
+      buyer.phone || "",
+      buyer.address || "",
+      buyer.gstin || "",
+      buyer.state || "",
+      buyer.stateCode || "",
+      JSON.stringify(consignee),
+      id
+    ]);
+
+    const [rows] = await pool.execute("SELECT * FROM customers WHERE id = ?", [id]);
+    return res.json({ success: true, message: "Customer profile updated successfully.", customer: rows[0] });
+  } catch (error) {
+    console.error("Update customer error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
 
  // DELETE CUSTOMER API
 app.delete("/customers/:id", async (req, res) => {
